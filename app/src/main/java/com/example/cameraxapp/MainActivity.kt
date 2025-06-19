@@ -82,6 +82,9 @@ class MainActivity : AppCompatActivity() {
     private var initialY: Float = 0f // ドラッグ開始時のスタンプY座標
     private var initialTouchX: Float = 0f // ドラッグ開始時のタッチX座標
     private var initialTouchY: Float = 0f // ドラッグ開始時のタッチY座標
+    private var stampScale: Float = 1.0f // スタンプのスケール値
+    private var initialScale: Float = 1.0f // ピンチ開始時のスケール値
+    private var initialDistance: Float = 0f // ピンチ開始時の指の距離
 
     // 写真撮影用のCameraXコンポーネント
     private var imageCapture: ImageCapture? = null
@@ -117,6 +120,13 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_SHORT).show()
         }
     }
+
+    // 一時的に合成画像を保持する変数
+    private var pendingResultBitmap: Bitmap? = null
+    private var pendingOriginalBitmap: Bitmap? = null
+    private var pendingScaledStampBitmap: Bitmap? = null
+    private var pendingUri: Uri? = null
+    private var pendingExifData: Map<String, String>? = null
 
     /**
      * 画像の輝度を分析するための内部クラス
@@ -267,9 +277,9 @@ class MainActivity : AppCompatActivity() {
         stampImageView.layoutParams = stampParams
         frameLayout.addView(stampImageView)
         
-        // ドラッグ処理の設定
+        // ドラッグとピンチジェスチャーの処理を設定
         stampImageView.setOnTouchListener { view, event ->
-            when (event.action) {
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     // タッチ開始時の位置を記録
                     initialX = view.x
@@ -278,16 +288,43 @@ class MainActivity : AppCompatActivity() {
                     initialTouchY = event.rawY
                     true
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    // 2本目の指が触れた時（ピンチ開始）
+                    if (event.pointerCount == 2) {
+                        initialScale = stampScale
+                        initialDistance = calculateDistance(event)
+                    }
+                    true
+                }
                 MotionEvent.ACTION_MOVE -> {
-                    // 移動量を計算して反映
-                    val dx = event.rawX - initialTouchX
-                    val dy = event.rawY - initialTouchY
-                    view.x = initialX + dx
-                    view.y = initialY + dy
-                    
-                    // 現在位置を保存
-                    stampX = view.x
-                    stampY = view.y
+                    if (event.pointerCount == 2) {
+                        // ピンチジェスチャー（拡大縮小）
+                        val currentDistance = calculateDistance(event)
+                        val scale = initialScale * (currentDistance / initialDistance)
+                        // スケールの制限（0.5倍から3倍まで）
+                        stampScale = scale.coerceIn(0.5f, 3.0f)
+                        view.scaleX = stampScale
+                        view.scaleY = stampScale
+                    } else {
+                        // ドラッグ処理
+                        val dx = event.rawX - initialTouchX
+                        val dy = event.rawY - initialTouchY
+                        view.x = initialX + dx
+                        view.y = initialY + dy
+                        
+                        // 現在位置を保存
+                        stampX = view.x
+                        stampY = view.y
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    // タッチが離された時
+                    if (event.pointerCount <= 1) {
+                        // 最後の指が離された時
+                        initialX = view.x
+                        initialY = view.y
+                    }
                     true
                 }
                 else -> false
@@ -317,14 +354,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 2点間の距離を計算するメソッド
+     */
+    private fun calculateDistance(event: MotionEvent): Float {
+        val dx = event.getX(0) - event.getX(1)
+        val dy = event.getY(0) - event.getY(1)
+        return kotlin.math.sqrt(dx * dx + dy * dy)
+    }
+
+    /**
      * 写真を撮影するメソッド
      * スタンプを合成した写真を保存する
      */
     private fun takePhoto() {
-        // ImageCaptureが初期化されていない場合は早期リターン
         val imageCapture = imageCapture ?: return
-
-        // タイムスタンプ付きの名前とMediaStoreエントリを作成
         val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US)
             .format(System.currentTimeMillis())
         val contentValues = ContentValues().apply {
@@ -334,182 +377,211 @@ class MainActivity : AppCompatActivity() {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraX-Image")
             }
         }
-
-        // ファイルとメタデータを含む出力オプションを作成
         val outputOptions = ImageCapture.OutputFileOptions
             .Builder(contentResolver,
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 contentValues)
             .build()
-
-        // 画像キャプチャリスナーを設定
         imageCapture.takePicture(
             outputOptions,
             ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
-                // 写真撮影に失敗した場合
                 override fun onError(exc: ImageCaptureException) {
                     Log.e(TAG, "写真の撮影に失敗しました: ${exc.message}", exc)
                     Toast.makeText(baseContext, "エラーが発生しました", Toast.LENGTH_SHORT).show()
                 }
-
-                // 写真が保存された場合
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
                     try {
-                        // 撮影した写真を読み込む
                         val uri = output.savedUri ?: return
                         val inputStream = contentResolver.openInputStream(uri) ?: return
                         val originalBitmap = BitmapFactory.decodeStream(inputStream)
                         inputStream.close()
-
-                        // スタンプ画像を読み込む現在はstamp.pngのファイルのみを検索
                         val stampDrawable = ContextCompat.getDrawable(baseContext, R.drawable.stamp) ?: return
                         val stampBitmap = (stampDrawable as BitmapDrawable).bitmap
-
-                        // 合成用のBitmapを作成
                         val resultBitmap = Bitmap.createBitmap(
                             originalBitmap.width,
                             originalBitmap.height,
                             Bitmap.Config.ARGB_8888
                         )
-
-                        // 写真とスタンプを合成
                         val canvas = Canvas(resultBitmap)
                         canvas.drawBitmap(originalBitmap, 0f, 0f, null)
-
-                        // スタンプのサイズを計算（写真の1/5のサイズ）
-                        val stampSize = originalBitmap.width / 5
+                        val previewView = viewFinder
+                        val previewWidth = previewView.width.toFloat()
+                        val previewHeight = previewView.height.toFloat()
+                        val previewAspectRatio = previewWidth / previewHeight
+                        val photoAspectRatio = originalBitmap.width.toFloat() / originalBitmap.height.toFloat()
+                        val actualPreviewWidth: Float
+                        val actualPreviewHeight: Float
+                        val previewOffsetX: Float
+                        val previewOffsetY: Float
+                        if (previewAspectRatio > photoAspectRatio) {
+                            actualPreviewHeight = previewHeight
+                            actualPreviewWidth = previewHeight * photoAspectRatio
+                            previewOffsetX = (previewWidth - actualPreviewWidth) / 2
+                            previewOffsetY = 0f
+                        } else {
+                            actualPreviewWidth = previewWidth
+                            actualPreviewHeight = previewWidth / photoAspectRatio
+                            previewOffsetX = 0f
+                            previewOffsetY = (previewHeight - actualPreviewHeight) / 2
+                        }
+                        val adjustedStampX = stampX - previewOffsetX
+                        val adjustedStampY = stampY - previewOffsetY
+                        val scaleX = originalBitmap.width.toFloat() / actualPreviewWidth
+                        val scaleY = originalBitmap.height.toFloat() / actualPreviewHeight
+                        val finalX = adjustedStampX * scaleX
+                        val finalY = adjustedStampY * scaleY
+                        val actualStampWidth = stampImageView.width * stampScale
+                        val actualStampHeight = stampImageView.height * stampScale
+                        val photoStampSize = (actualStampWidth * scaleX).toInt()
                         val scaledStampBitmap = Bitmap.createScaledBitmap(
                             stampBitmap,
-                            stampSize,
-                            stampSize,
+                            photoStampSize,
+                            photoStampSize,
                             true
                         )
-
-                        // プレビュー画面とのサイズ比率を計算
-                        val previewWidth = viewFinder.width.toFloat()
-                        val previewHeight = viewFinder.height.toFloat()
-                        val scaleX = originalBitmap.width.toFloat() / previewWidth
-                        val scaleY = originalBitmap.height.toFloat() / previewHeight
-
-                        // スタンプの位置を写真のサイズに合わせて調整
-                        val adjustedX = stampX * scaleX
-                        val adjustedY = stampY * scaleY
-
-                        // スタンプを描画
-                        canvas.drawBitmap(scaledStampBitmap, adjustedX, adjustedY, null)
-
-                        // EXIF情報を設定
-                        val exifInterface = ExifInterface(getFilePathFromUri(uri) ?: return)
-                        
-                        // 基本的なEXIF情報を設定
-                        exifInterface.setAttribute(ExifInterface.TAG_DATETIME, SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(System.currentTimeMillis()))
-                        exifInterface.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
-                        exifInterface.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-                        
-                        // カスタムEXIF情報（スタンプの位置情報）を設定
-                        exifInterface.setAttribute(ExifInterface.TAG_USER_COMMENT, "StampPosition: X=${adjustedX}, Y=${adjustedY}")
-                        
-                        // アプリケーション名を設定
-                        exifInterface.setAttribute(ExifInterface.TAG_SOFTWARE, "CameraX Stamp App")
-                        
-                        // 位置情報をEXIFに設定
-                        currentLocation?.let { location ->
-                            // 緯度を設定
-                            val latitudeRef = if (location.latitude >= 0) "N" else "S"
-                            val latitudeValue = convertToExifLatLong(Math.abs(location.latitude))
-                            exifInterface.setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF, latitudeRef)
-                            exifInterface.setAttribute(ExifInterface.TAG_GPS_LATITUDE, latitudeValue)
-                            
-                            // 経度を設定
-                            val longitudeRef = if (location.longitude >= 0) "E" else "W"
-                            val longitudeValue = convertToExifLatLong(Math.abs(location.longitude))
-                            exifInterface.setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF, longitudeRef)
-                            exifInterface.setAttribute(ExifInterface.TAG_GPS_LONGITUDE, longitudeValue)
-                            
-                            // 高度を設定（メートル単位）
-                            if (location.hasAltitude()) {
-                                val altitude = location.altitude
-                                val altitudeRef = if (altitude >= 0) "0" else "1" // 0=海抜、1=海抜以下
-                                exifInterface.setAttribute(ExifInterface.TAG_GPS_ALTITUDE_REF, altitudeRef)
-                                exifInterface.setAttribute(ExifInterface.TAG_GPS_ALTITUDE, "${Math.abs(altitude)}")
-                            }
-                            
-                            // 撮影時間を設定（UTC時間）
-                            val utcTime = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply { 
-                                timeZone = TimeZone.getTimeZone("UTC") 
-                            }.format(location.time)
-                            exifInterface.setAttribute(ExifInterface.TAG_GPS_DATESTAMP, utcTime.substring(0, 10).replace(":", "/"))
-                            exifInterface.setAttribute(ExifInterface.TAG_GPS_TIMESTAMP, utcTime.substring(11))
-                            
-                            Log.d(TAG, "位置情報をEXIFに設定しました: ${location.latitude}, ${location.longitude}")
-                        }
-                        
-                        // EXIF情報を保存
-                        exifInterface.saveAttributes()
-                        
-                        // 合成した画像を保存
-                        contentResolver.openOutputStream(uri)?.use { outputStream ->
-                            resultBitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream)
-                        }
-                        
-                        // 画像保存後にEXIF情報を再設定（画像の保存によってEXIF情報が消えることがあるため）
-                        val updatedExif = ExifInterface(getFilePathFromUri(uri) ?: return)
-                        updatedExif.setAttribute(ExifInterface.TAG_DATETIME, SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(System.currentTimeMillis()))
-                        updatedExif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
-                        updatedExif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-                        updatedExif.setAttribute(ExifInterface.TAG_USER_COMMENT, "StampPosition: X=${adjustedX}, Y=${adjustedY}")
-                        updatedExif.setAttribute(ExifInterface.TAG_SOFTWARE, "CameraX Stamp App")
-                        
-                        // 位置情報を再設定
-                        currentLocation?.let { location ->
-                            val latitudeRef = if (location.latitude >= 0) "N" else "S"
-                            val latitudeValue = convertToExifLatLong(Math.abs(location.latitude))
-                            updatedExif.setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF, latitudeRef)
-                            updatedExif.setAttribute(ExifInterface.TAG_GPS_LATITUDE, latitudeValue)
-                            
-                            val longitudeRef = if (location.longitude >= 0) "E" else "W"
-                            val longitudeValue = convertToExifLatLong(Math.abs(location.longitude))
-                            updatedExif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF, longitudeRef)
-                            updatedExif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE, longitudeValue)
-                            
-                            if (location.hasAltitude()) {
-                                val altitude = location.altitude
-                                val altitudeRef = if (altitude >= 0) "0" else "1"
-                                updatedExif.setAttribute(ExifInterface.TAG_GPS_ALTITUDE_REF, altitudeRef)
-                                updatedExif.setAttribute(ExifInterface.TAG_GPS_ALTITUDE, "${Math.abs(altitude)}")
-                            }
-                            
-                            val utcTime = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply { 
-                                timeZone = TimeZone.getTimeZone("UTC") 
-                            }.format(location.time)
-                            updatedExif.setAttribute(ExifInterface.TAG_GPS_DATESTAMP, utcTime.substring(0, 10).replace(":", "/"))
-                            updatedExif.setAttribute(ExifInterface.TAG_GPS_TIMESTAMP, utcTime.substring(11))
-                        }
-                        
-                        updatedExif.saveAttributes()
-
-                        // Bitmapをリサイクル（メモリリーク防止）
-                        originalBitmap.recycle()
-                        scaledStampBitmap.recycle()
-                        resultBitmap.recycle()
-
-                        // 成功メッセージを表示（位置情報の有無を含める）
-                        val locationInfo = if (currentLocation != null) "（位置情報あり）" else "（位置情報なし）"
-                        val msg = "EXIF情報付きスタンプ写真を保存しました${locationInfo}: ${uri}"
-                        Toast.makeText(baseContext, msg, Toast.LENGTH_SHORT).show()
-                        Log.d(TAG, msg)
-
-                        // 写真保存後に位置情報を表示
-                        showLocationInfo()
+                        val clampedX = finalX.coerceIn(0f, (originalBitmap.width - photoStampSize).toFloat())
+                        val clampedY = finalY.coerceIn(0f, (originalBitmap.height - photoStampSize).toFloat())
+                        canvas.drawBitmap(scaledStampBitmap, clampedX, clampedY, null)
+                        // 一時的に保持
+                        pendingResultBitmap = resultBitmap
+                        pendingOriginalBitmap = originalBitmap
+                        pendingScaledStampBitmap = scaledStampBitmap
+                        pendingUri = uri
+                        // EXIF用データも一時保存
+                        val exifData = mutableMapOf<String, String>()
+                        exifData["clampedX"] = clampedX.toString()
+                        exifData["clampedY"] = clampedY.toString()
+                        exifData["stampScale"] = stampScale.toString()
+                        pendingExifData = exifData
+                        // プレビュー表示
+                        showPhotoPreviewDialog()
                     } catch (e: Exception) {
-                        // エラー処理
-                        Log.e(TAG, "スタンプの合成またはEXIF情報の設定に失敗しました: ${e.message}", e)
-                        Toast.makeText(baseContext, "スタンプの合成またはEXIF情報の設定に失敗しました", Toast.LENGTH_SHORT).show()
+                        Log.e(TAG, "スタンプの合成またはプレビュー準備に失敗しました: ${e.message}", e)
+                        Toast.makeText(baseContext, "スタンプの合成またはプレビュー準備に失敗しました", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
         )
+    }
+
+    // プレビュー用ダイアログを表示
+    private fun showPhotoPreviewDialog() {
+        val previewBitmap = pendingResultBitmap ?: return
+        val imageView = ImageView(this)
+        imageView.setImageBitmap(previewBitmap)
+        imageView.adjustViewBounds = true
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("写真プレビュー")
+            .setView(imageView)
+            .setPositiveButton("保存") { _, _ ->
+                savePendingPhoto()
+            }
+            .setNegativeButton("キャンセル") { dialog, _ ->
+                // 一時Bitmapをリサイクル
+                pendingResultBitmap?.recycle()
+                pendingScaledStampBitmap?.recycle()
+                pendingOriginalBitmap?.recycle()
+                pendingResultBitmap = null
+                pendingScaledStampBitmap = null
+                pendingOriginalBitmap = null
+                pendingUri = null
+                pendingExifData = null
+                dialog.dismiss()
+            }
+            .setCancelable(false)
+            .create()
+        dialog.show()
+    }
+
+    // 保存処理を分離
+    private fun savePendingPhoto() {
+        val resultBitmap = pendingResultBitmap ?: return
+        val originalBitmap = pendingOriginalBitmap ?: return
+        val scaledStampBitmap = pendingScaledStampBitmap ?: return
+        val uri = pendingUri ?: return
+        val exifData = pendingExifData ?: return
+        try {
+            // EXIF情報を設定
+            val exifInterface = ExifInterface(getFilePathFromUri(uri) ?: return)
+            exifInterface.setAttribute(ExifInterface.TAG_DATETIME, SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(System.currentTimeMillis()))
+            exifInterface.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+            exifInterface.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+            exifInterface.setAttribute(ExifInterface.TAG_USER_COMMENT, "StampPosition: X=${exifData["clampedX"]}, Y=${exifData["clampedY"]}, Scale=${exifData["stampScale"]}")
+            exifInterface.setAttribute(ExifInterface.TAG_SOFTWARE, "CameraX Stamp App")
+            currentLocation?.let { location ->
+                val latitudeRef = if (location.latitude >= 0) "N" else "S"
+                val latitudeValue = convertToExifLatLong(Math.abs(location.latitude))
+                exifInterface.setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF, latitudeRef)
+                exifInterface.setAttribute(ExifInterface.TAG_GPS_LATITUDE, latitudeValue)
+                val longitudeRef = if (location.longitude >= 0) "E" else "W"
+                val longitudeValue = convertToExifLatLong(Math.abs(location.longitude))
+                exifInterface.setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF, longitudeRef)
+                exifInterface.setAttribute(ExifInterface.TAG_GPS_LONGITUDE, longitudeValue)
+                if (location.hasAltitude()) {
+                    val altitude = location.altitude
+                    val altitudeRef = if (altitude >= 0) "0" else "1"
+                    exifInterface.setAttribute(ExifInterface.TAG_GPS_ALTITUDE_REF, altitudeRef)
+                    exifInterface.setAttribute(ExifInterface.TAG_GPS_ALTITUDE, "${Math.abs(altitude)}")
+                }
+                val utcTime = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.format(location.time)
+                exifInterface.setAttribute(ExifInterface.TAG_GPS_DATESTAMP, utcTime.substring(0, 10).replace(":", "/"))
+                exifInterface.setAttribute(ExifInterface.TAG_GPS_TIMESTAMP, utcTime.substring(11))
+            }
+            exifInterface.saveAttributes()
+            // 合成した画像を保存
+            contentResolver.openOutputStream(uri)?.use { outputStream ->
+                resultBitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream)
+            }
+            // 画像保存後にEXIF情報を再設定
+            val updatedExif = ExifInterface(getFilePathFromUri(uri) ?: return)
+            updatedExif.setAttribute(ExifInterface.TAG_DATETIME, SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(System.currentTimeMillis()))
+            updatedExif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+            updatedExif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+            updatedExif.setAttribute(ExifInterface.TAG_USER_COMMENT, "StampPosition: X=${exifData["clampedX"]}, Y=${exifData["clampedY"]}, Scale=${exifData["stampScale"]}")
+            updatedExif.setAttribute(ExifInterface.TAG_SOFTWARE, "CameraX Stamp App")
+            currentLocation?.let { location ->
+                val latitudeRef = if (location.latitude >= 0) "N" else "S"
+                val latitudeValue = convertToExifLatLong(Math.abs(location.latitude))
+                updatedExif.setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF, latitudeRef)
+                updatedExif.setAttribute(ExifInterface.TAG_GPS_LATITUDE, latitudeValue)
+                val longitudeRef = if (location.longitude >= 0) "E" else "W"
+                val longitudeValue = convertToExifLatLong(Math.abs(location.longitude))
+                updatedExif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF, longitudeRef)
+                updatedExif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE, longitudeValue)
+                if (location.hasAltitude()) {
+                    val altitude = location.altitude
+                    val altitudeRef = if (altitude >= 0) "0" else "1"
+                    updatedExif.setAttribute(ExifInterface.TAG_GPS_ALTITUDE_REF, altitudeRef)
+                    updatedExif.setAttribute(ExifInterface.TAG_GPS_ALTITUDE, "${Math.abs(altitude)}")
+                }
+                val utcTime = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.format(location.time)
+                updatedExif.setAttribute(ExifInterface.TAG_GPS_DATESTAMP, utcTime.substring(0, 10).replace(":", "/"))
+                updatedExif.setAttribute(ExifInterface.TAG_GPS_TIMESTAMP, utcTime.substring(11))
+            }
+            updatedExif.saveAttributes()
+            // Bitmapをリサイクル
+            originalBitmap.recycle()
+            scaledStampBitmap.recycle()
+            resultBitmap.recycle()
+            pendingResultBitmap = null
+            pendingScaledStampBitmap = null
+            pendingOriginalBitmap = null
+            pendingUri = null
+            pendingExifData = null
+            val locationInfo = if (currentLocation != null) "（位置情報あり）" else "（位置情報なし）"
+            val msg = "EXIF情報付きスタンプ写真を保存しました${locationInfo}: ${uri}"
+            Toast.makeText(baseContext, msg, Toast.LENGTH_SHORT).show()
+            Log.d(TAG, msg)
+            showLocationInfo()
+        } catch (e: Exception) {
+            Log.e(TAG, "保存処理に失敗しました: ${e.message}", e)
+            Toast.makeText(baseContext, "保存処理に失敗しました", Toast.LENGTH_SHORT).show()
+        }
     }
 
     /**

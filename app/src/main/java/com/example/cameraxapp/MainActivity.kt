@@ -26,6 +26,7 @@ import android.util.Log
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
+import android.util.Size
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
@@ -37,6 +38,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import android.widget.ImageView
 import android.widget.FrameLayout
+import android.view.View
 import android.view.ViewGroup
 import java.io.File
 import android.view.Gravity
@@ -60,6 +62,9 @@ import androidx.camera.view.PreviewView
 import androidx.camera.core.Camera
 import android.view.ScaleGestureDetector
 
+/** 撮影画像の長辺の最大ピクセル（縦横比を保ったままファイルサイズを抑える） */
+private const val MAX_CAPTURE_LONG_SIDE = 1600
+
 /**
  * 輝度リスナーの型エイリアス定義
  * 画像の輝度（明るさ）の値を受け取るコールバック関数の型
@@ -75,7 +80,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var viewFinder: PreviewView
     private lateinit var imageCaptureButton: Button
     private lateinit var videoCaptureButton: Button
+    private lateinit var stampToggleButton: Button
     private lateinit var stampImageView: ImageView
+    
     
     // スタンプの位置を保持する変数
     private var stampX: Float = 0f // スタンプのX座標
@@ -87,6 +94,13 @@ class MainActivity : AppCompatActivity() {
     private var stampScale: Float = 1.0f // スタンプのスケール値
     private var initialScale: Float = 1.0f // ピンチ開始時のスケール値
     private var initialDistance: Float = 0f // ピンチ開始時の指の距離
+    private var isStampVisible: Boolean = true // スタンプの表示状態
+    
+    // 撮影時刻を保持する変数
+    private var captureTimestamp: Long = 0L
+    
+    // 小さいサイズで保存するかどうかのフラグ（true: 1280x960, false: 1600x1200）
+    private var useSmallSizeForSave: Boolean = false
 
     // 写真撮影用のCameraXコンポーネント
     private var imageCapture: ImageCapture? = null
@@ -178,48 +192,67 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * カメラを初期化し、プレビューを開始するメソッド
+     * カメラを開始するメソッド
+     * CameraXを使用してカメラプレビュー、写真撮影、ビデオ録画を設定する
      */
     private fun startCamera() {
-        // 既存のカメラプロバイダーがある場合は一度アンバインド
-        cameraProvider?.unbindAll()
-        
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
 
         cameraProviderFuture.addListener({
             try {
+                // CameraProviderを取得
                 val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
-                
-                // カメラプロバイダーの参照を保持
-                this.cameraProvider = cameraProvider
 
-                val preview = Preview.Builder()
-                    .build()
-                    .also {
-                        it.setSurfaceProvider(viewFinder.surfaceProvider)
+                // PreviewViewのサイズを取得してアスペクト比を計算
+                viewFinder.post {
+                    val previewViewWidth = viewFinder.width
+                    val previewViewHeight = viewFinder.height
+                    
+                    if (previewViewWidth > 0 && previewViewHeight > 0) {
+                        // PreviewViewのアスペクト比を計算
+                        val previewAspectRatio = previewViewWidth.toFloat() / previewViewHeight.toFloat()
+                        
+                        // 一般的なカメラ解像度から、プレビューのアスペクト比に最も近い解像度を選択
+                        // 高解像度を維持しつつ、アスペクト比を一致させる
+                        val targetResolution = calculateTargetResolution(previewAspectRatio)
+                        
+                        // プレビューユースケースの設定（解像度を指定）
+                        val preview = Preview.Builder()
+                            .setTargetResolution(targetResolution)
+                            .build()
+                            .also {
+                                it.setSurfaceProvider(viewFinder.surfaceProvider)
+                            }
+                        
+                        // レコーダーの設定（ビデオ録画用）
+                        val recorder = Recorder.Builder()
+                            .setQualitySelector(QualitySelector.from(Quality.HIGHEST,
+                                FallbackStrategy.higherQualityOrLowerThan(Quality.SD)))
+                            .build()
+                        videoCapture = VideoCapture.withOutput(recorder)
+
+                        // 写真撮影用の設定（プレビューと同じ縦横比、長辺1440以下でファイルサイズを抑える）
+                        val captureResolution = calculateCaptureResolution(targetResolution)
+                        imageCapture = ImageCapture.Builder()
+                            .setTargetResolution(captureResolution)
+                            .build()
+
+                        // デフォルトで背面カメラを選択
+                        val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+
+                        // 再バインド前にユースケースをアンバインド
+                        cameraProvider.unbindAll()
+
+                        // ユースケースをカメラにバインドし、Cameraオブジェクトを取得
+                        camera = cameraProvider.bindToLifecycle(
+                            this, cameraSelector, preview, imageCapture, videoCapture)
+                        
+                        Log.d(TAG, "カメラを正常に開始しました（プレビュー: ${targetResolution.width}x${targetResolution.height}, 撮影: ${captureResolution.width}x${captureResolution.height}, アスペクト比: $previewAspectRatio）")
+                    } else {
+                        // PreviewViewのサイズが取得できない場合はデフォルト設定
+                        setupCameraWithDefaultAspectRatio(cameraProvider)
                     }
-                
-                // レコーダーの設定（ビデオ録画用）
-                val recorder = Recorder.Builder()
-                    .setQualitySelector(QualitySelector.from(Quality.HIGHEST,
-                        FallbackStrategy.higherQualityOrLowerThan(Quality.SD)))
-                    .build()
-                videoCapture = VideoCapture.withOutput(recorder)
-
-                // 写真撮影用の設定
-                imageCapture = ImageCapture.Builder().build()
-
-                // デフォルトで背面カメラを選択
-                val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-
-                // 再バインド前にユースケースをアンバインド
-                cameraProvider.unbindAll()
-
-                // ユースケースをカメラにバインドし、Cameraオブジェクトを取得
-                camera = cameraProvider.bindToLifecycle(
-                    this, cameraSelector, preview, imageCapture, videoCapture)
-                
-                Log.d(TAG, "カメラを正常に開始しました")
+                }
 
             } catch(exc: Exception) {
                 // エラーログを出力
@@ -228,6 +261,144 @@ class MainActivity : AppCompatActivity() {
             }
 
         }, ContextCompat.getMainExecutor(this))
+    }
+    
+    /**
+     * プレビューのアスペクト比に基づいてターゲット解像度を計算するメソッド
+     */
+    private fun calculateTargetResolution(previewAspectRatio: Float): Size {
+        // 一般的なカメラ解像度のリスト（アスペクト比順）
+        val commonResolutions = listOf(
+            Size(1920, 1080),  // 16:9 (1.778)
+            Size(1280, 720),   // 16:9 (1.778)
+            Size(3264, 2448), // 4:3 (1.333)
+            Size(2592, 1944), // 4:3 (1.333)
+            Size(2048, 1536), // 4:3 (1.333)
+            Size(1600, 1200), // 4:3 (1.333)
+            Size(1280, 960),  // 4:3 (1.333)
+        )
+        
+        // プレビューのアスペクト比に最も近い解像度を選択
+        var bestResolution = commonResolutions[0]
+        var minDifference = Float.MAX_VALUE
+        
+        for (resolution in commonResolutions) {
+            val resolutionAspectRatio = resolution.width.toFloat() / resolution.height.toFloat()
+            val difference = kotlin.math.abs(previewAspectRatio - resolutionAspectRatio)
+            if (difference < minDifference) {
+                minDifference = difference
+                bestResolution = resolution
+            }
+        }
+        
+        return bestResolution
+    }
+    
+    /**
+     * 撮影解像度を計算する
+     * プレビューと同じ縦横比を保ち、長辺をMAX_CAPTURE_LONG_SIDE以下に抑えてファイルサイズを抑える
+     * @param baseResolution プレビューで使っている解像度（縦横比の基準）
+     * @return 長辺制限後の解像度（偶数ピクセルに丸める）
+     */
+    private fun calculateCaptureResolution(baseResolution: Size): Size {
+        val aspectRatio = baseResolution.width.toFloat() / baseResolution.height.toFloat()
+        val outW: Int
+        val outH: Int
+        if (aspectRatio >= 1f) {
+            outW = MAX_CAPTURE_LONG_SIDE
+            outH = (MAX_CAPTURE_LONG_SIDE / aspectRatio).toInt()
+        } else {
+            outH = MAX_CAPTURE_LONG_SIDE
+            outW = (MAX_CAPTURE_LONG_SIDE * aspectRatio).toInt()
+        }
+        val w = (outW / 2) * 2
+        val h = (outH / 2) * 2
+        return Size(kotlin.math.max(2, w), kotlin.math.max(2, h))
+    }
+    
+    /**
+     * デフォルトのアスペクト比でカメラを設定するメソッド
+     */
+    private fun setupCameraWithDefaultAspectRatio(cameraProvider: ProcessCameraProvider) {
+        try {
+            // デフォルトで4:3の解像度を使用（一般的なカメラアスペクト比）
+            val targetResolution = Size(3264, 2448)  // 4:3
+            
+            // プレビューユースケースの設定
+            val preview = Preview.Builder()
+                .setTargetResolution(targetResolution)
+                .build()
+                .also {
+                    it.setSurfaceProvider(viewFinder.surfaceProvider)
+                }
+            
+            // レコーダーの設定（ビデオ録画用）
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.from(Quality.HIGHEST,
+                    FallbackStrategy.higherQualityOrLowerThan(Quality.SD)))
+                .build()
+            videoCapture = VideoCapture.withOutput(recorder)
+
+            // 写真撮影用の設定（プレビューと同じ縦横比、長辺1440以下でファイルサイズを抑える）
+            val captureResolution = calculateCaptureResolution(targetResolution)
+            imageCapture = ImageCapture.Builder()
+                .setTargetResolution(captureResolution)
+                .build()
+
+            // デフォルトで背面カメラを選択
+            val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+
+            // 再バインド前にユースケースをアンバインド
+            cameraProvider.unbindAll()
+
+            // ユースケースをカメラにバインドし、Cameraオブジェクトを取得
+            camera = cameraProvider.bindToLifecycle(
+                this, cameraSelector, preview, imageCapture, videoCapture)
+            
+            Log.d(TAG, "カメラを正常に開始しました（プレビュー: ${targetResolution.width}x${targetResolution.height}, 撮影: ${captureResolution.width}x${captureResolution.height}）")
+        } catch(exc: Exception) {
+            Log.e(TAG, "カメラの設定に失敗しました", exc)
+            Toast.makeText(baseContext, "カメラの開始に失敗しました", Toast.LENGTH_SHORT).show()
+        }
+    }
+    
+    /**
+     * カメラを停止するメソッド
+     * リソースの解放とクリーンアップを行う
+     */
+    private fun stopCamera() {
+        try {
+            // 録画中の場合は停止
+            recording?.let { rec ->
+                rec.stop()
+                recording = null
+            }
+            
+            // カメラのリソースを解放
+            if (::camera.isInitialized) {
+                camera.cameraControl.cancelFocusAndMetering()
+                camera.cameraControl.setLinearZoom(0f)
+            }
+            
+            // プレビューをクリア
+            viewFinder.surfaceProvider?.let { surfaceProvider ->
+                // プレビューサーフェスをクリア
+                try {
+                    val surface = viewFinder.holder.surface
+                    if (surface.isValid) {
+                        val canvas = surface.lockCanvas()
+                        canvas.drawColor(android.graphics.Color.BLACK)
+                        surface.unlockCanvasAndPost(canvas)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "プレビューのクリアに失敗しました: ${e.message}")
+                }
+            }
+            
+            Log.d(TAG, "カメラを正常に停止しました")
+        } catch (e: Exception) {
+            Log.e(TAG, "カメラの停止中にエラーが発生しました: ${e.message}", e)
+        }
     }
 
     /**
@@ -242,6 +413,7 @@ class MainActivity : AppCompatActivity() {
         viewFinder = findViewById(R.id.viewFinder)
         imageCaptureButton = findViewById(R.id.image_capture_button)
         videoCaptureButton = findViewById(R.id.video_capture_button)
+        stampToggleButton = findViewById(R.id.stamp_toggle_button)
 
         // スタンプ画像オーバーレイを追加
         setupStampOverlay()
@@ -258,6 +430,10 @@ class MainActivity : AppCompatActivity() {
         // 写真撮影とビデオ録画ボタンのリスナーを設定
         imageCaptureButton.setOnClickListener { takePhoto() }
         videoCaptureButton.setOnClickListener { captureVideo() }
+        stampToggleButton.setOnClickListener { toggleStampVisibility() }
+        
+        // スタンプトグルボタンの初期テキストを設定
+        updateStampToggleButtonText()
 
         // カメラ操作用のExecutorを初期化
         cameraExecutor = Executors.newSingleThreadExecutor()
@@ -293,9 +469,30 @@ class MainActivity : AppCompatActivity() {
         stampImageView = ImageView(this)
         stampImageView.setImageResource(R.drawable.stamp)
         
-        // スタンプのサイズを画面の20%程度に設定
+        // スタンプの元の画像のアスペクト比を取得
+        val stampDrawable = ContextCompat.getDrawable(this, R.drawable.stamp)
+        val stampBitmap = (stampDrawable as? BitmapDrawable)?.bitmap
+        val stampAspectRatio = if (stampBitmap != null) {
+            stampBitmap.width.toFloat() / stampBitmap.height.toFloat()
+        } else {
+            1.0f // デフォルト値（正方形）
+        }
+        
+        // スタンプのサイズを画面の20%程度に設定（アスペクト比を保持）
         val displayMetrics = resources.displayMetrics
-        val stampSize = (displayMetrics.widthPixels * 0.2).toInt()
+        val baseStampSize = (displayMetrics.widthPixels * 0.2).toInt()
+        val stampWidth: Int
+        val stampHeight: Int
+        
+        if (stampAspectRatio > 1.0f) {
+            // 横長の場合
+            stampWidth = baseStampSize
+            stampHeight = (baseStampSize / stampAspectRatio).toInt()
+        } else {
+            // 縦長または正方形の場合
+            stampWidth = (baseStampSize * stampAspectRatio).toInt()
+            stampHeight = baseStampSize
+        }
         
         // スタンプを含むFrameLayoutを作成
         val frameLayout = FrameLayout(this)
@@ -304,10 +501,10 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT
         )
         
-        // スタンプのレイアウトパラメータを設定
+        // スタンプのレイアウトパラメータを設定（アスペクト比を保持）
         val stampParams = FrameLayout.LayoutParams(
-            stampSize,
-            stampSize
+            stampWidth,
+            stampHeight
         ).apply {
             gravity = Gravity.NO_GRAVITY  // 重力を解除して自由に移動できるように
         }
@@ -391,13 +588,16 @@ class MainActivity : AppCompatActivity() {
                 stampY = frameLayout.height * stampYPercent
             } else if (stampX == 0f && stampY == 0f) {
                 // 初回起動時のみデフォルト位置を設定
-                stampX = frameLayout.width - stampSize - 32f
-                stampY = frameLayout.height - stampSize - 32f
+                stampX = frameLayout.width - stampWidth - 32f
+                stampY = frameLayout.height - stampHeight - 32f
             }
             stampImageView.x = stampX
             stampImageView.y = stampY
             stampImageView.scaleX = stampScale
             stampImageView.scaleY = stampScale
+            // スタンプの表示状態を復元
+            stampImageView.visibility = if (isStampVisible) View.VISIBLE else View.GONE
+            updateStampToggleButtonText()
         }
         // ピンチズーム用: FrameLayout全体でピンチイベントを受け取る
         frameLayout.setOnTouchListener { _, event ->
@@ -416,135 +616,211 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 写真を撮影するメソッド
+     * スタンプの表示/非表示を切り替えるメソッド
+     */
+    private fun toggleStampVisibility() {
+        isStampVisible = !isStampVisible
+        stampImageView.visibility = if (isStampVisible) View.VISIBLE else View.GONE
+        updateStampToggleButtonText()
+    }
+
+    /**
+     * スタンプトグルボタンのテキストを更新するメソッド
+     */
+    private fun updateStampToggleButtonText() {
+        stampToggleButton.text = if (isStampVisible) {
+            getString(R.string.hide_stamp)
+        } else {
+            getString(R.string.toggle_stamp)
+        }
+    }
+
+    /**
      * スタンプを合成した写真を保存する
      */
     private fun takePhoto() {
         val imageCapture = imageCapture ?: return
-        val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US)
-            .format(System.currentTimeMillis())
-        val contentValues = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if(Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraX-Image")
-            }
-        }
-        val outputOptions = ImageCapture.OutputFileOptions
-            .Builder(contentResolver,
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                contentValues)
-            .build()
-        imageCapture.takePicture(
-            outputOptions,
-            ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onError(exc: ImageCaptureException) {
-                    Log.e(TAG, "写真の撮影に失敗しました: ${exc.message}", exc)
-                    Toast.makeText(baseContext, "エラーが発生しました", Toast.LENGTH_SHORT).show()
+        
+        // 撮影時刻を記録（撮影ボタンが押された瞬間）
+        captureTimestamp = System.currentTimeMillis()
+        
+        try {
+            val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US)
+                .format(System.currentTimeMillis())
+            val contentValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if(Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraX-Image")
                 }
-                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    try {
-                        val uri = output.savedUri ?: return
-                        val inputStream = contentResolver.openInputStream(uri) ?: return
-                        val imageBytes = inputStream.readBytes()
-                        inputStream.close()
-                        // EXIFから向きを取得
-                        val tempFile = File.createTempFile("temp_exif", ".jpg", cacheDir)
-                        tempFile.writeBytes(imageBytes)
-                        val exif = ExifInterface(tempFile.absolutePath)
-                        val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-                        // Bitmap生成
-                        var originalBitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
-                        originalBitmap = when (orientation) {
-                            ExifInterface.ORIENTATION_ROTATE_90 -> rotateBitmap(originalBitmap, 90f)
-                            ExifInterface.ORIENTATION_ROTATE_180 -> rotateBitmap(originalBitmap, 180f)
-                            ExifInterface.ORIENTATION_ROTATE_270 -> rotateBitmap(originalBitmap, 270f)
-                            else -> originalBitmap
-                        }
-                        tempFile.delete()
-                        val stampDrawable = ContextCompat.getDrawable(baseContext, R.drawable.stamp) ?: return
-                        val stampBitmap = (stampDrawable as BitmapDrawable).bitmap
-                        val resultBitmap = Bitmap.createBitmap(
-                            originalBitmap.width,
-                            originalBitmap.height,
-                            Bitmap.Config.ARGB_8888
-                        )
-                        val canvas = Canvas(resultBitmap)
-                        canvas.drawBitmap(originalBitmap, 0f, 0f, null)
-                        val previewView = viewFinder
-                        val previewWidth = previewView.width.toFloat()
-                        val previewHeight = previewView.height.toFloat()
-                        val previewAspectRatio = previewWidth / previewHeight
-                        val photoAspectRatio = originalBitmap.width.toFloat() / originalBitmap.height.toFloat()
-                        val actualPreviewWidth: Float
-                        val actualPreviewHeight: Float
-                        val previewOffsetX: Float
-                        val previewOffsetY: Float
-                        if (previewAspectRatio > photoAspectRatio) {
-                            actualPreviewHeight = previewHeight
-                            actualPreviewWidth = previewHeight * photoAspectRatio
-                            previewOffsetX = (previewWidth - actualPreviewWidth) / 2
-                            previewOffsetY = 0f
-                        } else {
-                            actualPreviewWidth = previewWidth
-                            actualPreviewHeight = previewWidth / photoAspectRatio
-                            previewOffsetX = 0f
-                            previewOffsetY = (previewHeight - actualPreviewHeight) / 2
-                        }
-                        val adjustedStampX = stampX - previewOffsetX
-                        val adjustedStampY = stampY - previewOffsetY
-                        val scaleX = originalBitmap.width.toFloat() / actualPreviewWidth
-                        val scaleY = originalBitmap.height.toFloat() / actualPreviewHeight
-                        val finalX = adjustedStampX * scaleX
-                        val finalY = adjustedStampY * scaleY
-                        val actualStampWidth = stampImageView.width * stampScale
-                        val actualStampHeight = stampImageView.height * stampScale
-                        val photoStampSize = (actualStampWidth * scaleX).toInt()
-                        val scaledStampBitmap = Bitmap.createScaledBitmap(
-                            stampBitmap,
-                            photoStampSize,
-                            photoStampSize,
-                            true
-                        )
-                        val clampedX = finalX.coerceIn(0f, (originalBitmap.width - photoStampSize).toFloat())
-                        val clampedY = finalY.coerceIn(0f, (originalBitmap.height - photoStampSize).toFloat())
-                        canvas.drawBitmap(scaledStampBitmap, clampedX, clampedY, null)
-                        // 一時的に保持
-                        pendingResultBitmap = resultBitmap
-                        pendingOriginalBitmap = originalBitmap
-                        pendingScaledStampBitmap = scaledStampBitmap
-                        pendingUri = uri
-                        // EXIF用データも一時保存
-                        val exifData = mutableMapOf<String, String>()
-                        exifData["clampedX"] = clampedX.toString()
-                        exifData["clampedY"] = clampedY.toString()
-                        exifData["stampScale"] = stampScale.toString()
-                        pendingExifData = exifData
-                        // 合成済み画像をMediaStoreに保存
-                        val contentValues = ContentValues().apply {
-                            put(MediaStore.Images.Media.DISPLAY_NAME, "stamped_${System.currentTimeMillis()}.jpg")
-                            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
-                                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraX-Image")
+            }
+            val outputOptions = ImageCapture.OutputFileOptions
+                .Builder(contentResolver,
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    contentValues)
+                .build()
+            imageCapture.takePicture(
+                outputOptions,
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onError(exc: ImageCaptureException) {
+                        Log.e(TAG, "写真の撮影に失敗しました: ${exc.message}", exc)
+                        Toast.makeText(baseContext, "エラーが発生しました", Toast.LENGTH_SHORT).show()
+                    }
+                    override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                        try {
+                            val uri = output.savedUri ?: return
+                            val inputStream = contentResolver.openInputStream(uri) ?: return
+                            val imageBytes = inputStream.readBytes()
+                            inputStream.close()
+                            
+                            // EXIFから向きを取得（エラーハンドリングを強化）
+                            val tempFile = File.createTempFile("temp_exif", ".jpg", cacheDir)
+                            tempFile.writeBytes(imageBytes)
+                            
+                            var orientation = ExifInterface.ORIENTATION_NORMAL
+                            try {
+                                val exif = ExifInterface(tempFile.absolutePath)
+                                orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "EXIF情報の読み取りに失敗しました: ${e.message}")
+                                // デフォルト値を使用
                             }
-                        }
-                        val resolver = applicationContext.contentResolver
-                        val stampedUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-                        stampedUri?.let { uri ->
-                            resolver.openOutputStream(uri)?.use { out ->
-                                resultBitmap.compress(Bitmap.CompressFormat.JPEG, 100, out)
+                            
+                            // Bitmap生成
+                            var originalBitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
+                            if (originalBitmap == null) {
+                                Log.e(TAG, "Bitmapの生成に失敗しました")
+                                Toast.makeText(baseContext, "画像の処理に失敗しました", Toast.LENGTH_SHORT).show()
+                                return
                             }
-                            // プレビューアクティビティに遷移
-                            showPhotoPreviewActivity(uri)
+                            
+                            originalBitmap = when (orientation) {
+                                ExifInterface.ORIENTATION_ROTATE_90 -> rotateBitmap(originalBitmap, 90f)
+                                ExifInterface.ORIENTATION_ROTATE_180 -> rotateBitmap(originalBitmap, 180f)
+                                ExifInterface.ORIENTATION_ROTATE_270 -> rotateBitmap(originalBitmap, 270f)
+                                else -> originalBitmap
+                            }
+                            
+                            tempFile.delete()
+                            
+                            val stampDrawable = ContextCompat.getDrawable(baseContext, R.drawable.stamp) ?: return
+                            val stampBitmap = (stampDrawable as BitmapDrawable).bitmap
+                            val resultBitmap = Bitmap.createBitmap(
+                                originalBitmap.width,
+                                originalBitmap.height,
+                                Bitmap.Config.ARGB_8888
+                            )
+                            val canvas = Canvas(resultBitmap)
+                            canvas.drawBitmap(originalBitmap, 0f, 0f, null)
+                            
+                            // スタンプが表示されている場合のみ合成する
+                            if (isStampVisible) {
+                                val previewView = viewFinder
+                                val previewWidth = previewView.width.toFloat()
+                                val previewHeight = previewView.height.toFloat()
+                                
+                                if (previewWidth <= 0 || previewHeight <= 0) {
+                                    Log.w(TAG, "プレビューのサイズが無効です: ${previewWidth}x${previewHeight}")
+                                    // デフォルト値を使用
+                                    val defaultPreviewWidth = 1080f
+                                    val defaultPreviewHeight = 1920f
+                                    processStampOverlay(originalBitmap, stampBitmap, resultBitmap, canvas, 
+                                        defaultPreviewWidth, defaultPreviewHeight)
+                                } else {
+                                    processStampOverlay(originalBitmap, stampBitmap, resultBitmap, canvas, 
+                                        previewWidth, previewHeight)
+                                }
+                            }
+                            
+                            // 一時的に保持
+                            pendingResultBitmap = resultBitmap
+                            pendingOriginalBitmap = originalBitmap
+                            pendingScaledStampBitmap = stampBitmap
+                            pendingUri = uri
+                            
+                            // プレビュー画面に遷移
+                            val intent = Intent(this@MainActivity, PhotoPreviewActivity::class.java)
+                            intent.putExtra("resultBitmap", resultBitmap)
+                            intent.putExtra("originalBitmap", originalBitmap)
+                            intent.putExtra("scaledStampBitmap", stampBitmap)
+                            intent.putExtra("uri", uri.toString())
+                            intent.putExtra(PhotoPreviewActivity.EXTRA_USE_SMALL_SIZE, useSmallSizeForSave)
+                            startActivity(intent)
+                            
+                        } catch (e: Exception) {
+                            Log.e(TAG, "画像処理中にエラーが発生しました: ${e.message}", e)
+                            Toast.makeText(baseContext, "画像の処理に失敗しました", Toast.LENGTH_SHORT).show()
                         }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "スタンプの合成またはプレビュー準備に失敗しました: ${e.message}", e)
-                        Toast.makeText(baseContext, "スタンプの合成またはプレビュー準備に失敗しました", Toast.LENGTH_SHORT).show()
                     }
                 }
-            }
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "写真撮影の開始に失敗しました: ${e.message}", e)
+            Toast.makeText(baseContext, "写真撮影に失敗しました", Toast.LENGTH_SHORT).show()
+        }
+    }
+    
+    /**
+     * スタンプのオーバーレイ処理を行うヘルパーメソッド
+     */
+    private fun processStampOverlay(
+        originalBitmap: Bitmap,
+        stampBitmap: Bitmap,
+        resultBitmap: Bitmap,
+        canvas: Canvas,
+        previewWidth: Float,
+        previewHeight: Float
+    ) {
+        val previewAspectRatio = previewWidth / previewHeight
+        val photoAspectRatio = originalBitmap.width.toFloat() / originalBitmap.height.toFloat()
+        val actualPreviewWidth: Float
+        val actualPreviewHeight: Float
+        val previewOffsetX: Float
+        val previewOffsetY: Float
+        
+        if (previewAspectRatio > photoAspectRatio) {
+            actualPreviewHeight = previewHeight
+            actualPreviewWidth = previewHeight * photoAspectRatio
+            previewOffsetX = (previewWidth - actualPreviewWidth) / 2
+            previewOffsetY = 0f
+        } else {
+            actualPreviewWidth = previewWidth
+            actualPreviewHeight = previewWidth / photoAspectRatio
+            previewOffsetX = 0f
+            previewOffsetY = (previewHeight - actualPreviewHeight) / 2
+        }
+        
+        val adjustedStampX = stampX - previewOffsetX
+        val adjustedStampY = stampY - previewOffsetY
+        val scaleX = originalBitmap.width.toFloat() / actualPreviewWidth
+        val scaleY = originalBitmap.height.toFloat() / actualPreviewHeight
+        val finalX = adjustedStampX * scaleX
+        val finalY = adjustedStampY * scaleY
+        
+        // スタンプの元のアスペクト比を取得
+        val stampAspectRatio = stampBitmap.width.toFloat() / stampBitmap.height.toFloat()
+        
+        // プレビュー上のスタンプの実際のサイズ（スケール適用後）
+        val actualStampWidth = stampImageView.width * stampScale
+        val actualStampHeight = stampImageView.height * stampScale
+        
+        // 写真上のスタンプのサイズ（アスペクト比を保持）
+        val photoStampWidth = (actualStampWidth * scaleX).toInt()
+        val photoStampHeight = (actualStampHeight * scaleY).toInt()
+        
+        // アスペクト比を保持してスケール
+        val scaledStampBitmap = Bitmap.createScaledBitmap(
+            stampBitmap,
+            photoStampWidth,
+            photoStampHeight,
+            true
         )
+        
+        val clampedX = finalX.coerceIn(0f, (originalBitmap.width - photoStampWidth).toFloat())
+        val clampedY = finalY.coerceIn(0f, (originalBitmap.height - photoStampHeight).toFloat())
+        
+        canvas.drawBitmap(scaledStampBitmap, clampedX, clampedY, null)
     }
 
     // プレビュー用アクティビティに遷移
@@ -556,6 +832,8 @@ class MainActivity : AppCompatActivity() {
             putExtra(PhotoPreviewActivity.EXTRA_STAMP_X, stampX)
             putExtra(PhotoPreviewActivity.EXTRA_STAMP_Y, stampY)
             putExtra(PhotoPreviewActivity.EXTRA_STAMP_SCALE, stampScale)
+            // 撮影時刻を渡す
+            putExtra(PhotoPreviewActivity.EXTRA_CAPTURE_TIMESTAMP, captureTimestamp)
             currentLocation?.let { location ->
                 putExtra(PhotoPreviewActivity.EXTRA_LOCATION_LAT, location.latitude)
                 putExtra(PhotoPreviewActivity.EXTRA_LOCATION_LNG, location.longitude)
@@ -628,68 +906,75 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // 新しい録画セッションを作成して開始
-        val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US)
-            .format(System.currentTimeMillis())
-        val contentValues = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/CameraX-Video")
+        try {
+            // 新しい録画セッションを作成して開始
+            val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US)
+                .format(System.currentTimeMillis())
+            val contentValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/CameraX-Video")
+                }
             }
-        }
 
-        // MediaStoreの出力オプションを設定
-        val mediaStoreOutputOptions = MediaStoreOutputOptions
-            .Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
-            .setContentValues(contentValues)
-            .build()
-        
-        recording = videoCapture.output
-            .prepareRecording(this, mediaStoreOutputOptions)
-            .apply {
-                // 音声録音の権限がある場合は音声を有効化
-                if (PermissionChecker.checkSelfPermission(this@MainActivity,
-                        Manifest.permission.RECORD_AUDIO) ==
-                    PermissionChecker.PERMISSION_GRANTED)
-                {
-                    withAudioEnabled()
-                }
-            }
-            .start(ContextCompat.getMainExecutor(this)) { recordEvent ->
-                // 録画イベントに応じた処理
-                when(recordEvent) {
-                    // 録画開始時
-                    is VideoRecordEvent.Start -> {
-                        videoCaptureButton.apply {
-                            text = getString(R.string.stop_capture)
-                            isEnabled = true
-                        }
-                    }
-                    // 録画終了時
-                    is VideoRecordEvent.Finalize -> {
-                        if (!recordEvent.hasError()) {
-                            // 成功メッセージを表示
-                            val msg = "ビデオの録画に成功しました: " +
-                                    "${recordEvent.outputResults.outputUri}"
-                            Toast.makeText(baseContext, msg, Toast.LENGTH_SHORT)
-                                .show()
-                            Log.d(TAG, msg)
-                        } else {
-                            // エラー処理
-                            recording?.close()
-                            recording = null
-                            Log.e(TAG, "ビデオの録画がエラーで終了しました: " +
-                                    "${recordEvent.error}")
-                        }
-                        // ボタンテキストを「録画開始」に戻す
-                        videoCaptureButton.apply {
-                            text = getString(R.string.start_capture)
-                            isEnabled = true
-                        }
+            // MediaStoreの出力オプションを設定
+            val mediaStoreOutputOptions = MediaStoreOutputOptions
+                .Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                .setContentValues(contentValues)
+                .build()
+            
+            recording = videoCapture.output
+                .prepareRecording(this, mediaStoreOutputOptions)
+                .apply {
+                    // 音声録音の権限がある場合は音声を有効化
+                    if (PermissionChecker.checkSelfPermission(this@MainActivity,
+                            Manifest.permission.RECORD_AUDIO) ==
+                        PermissionChecker.PERMISSION_GRANTED)
+                    {
+                        withAudioEnabled()
                     }
                 }
-            }
+                .start(ContextCompat.getMainExecutor(this)) { recordEvent ->
+                    // 録画イベントに応じた処理
+                    when(recordEvent) {
+                        // 録画開始時
+                        is VideoRecordEvent.Start -> {
+                            videoCaptureButton.apply {
+                                text = getString(R.string.stop_capture)
+                                isEnabled = true
+                            }
+                        }
+                        // 録画終了時
+                        is VideoRecordEvent.Finalize -> {
+                            if (!recordEvent.hasError()) {
+                                // 成功メッセージを表示
+                                val msg = "ビデオの録画に成功しました: " +
+                                        "${recordEvent.outputResults.outputUri}"
+                                Toast.makeText(baseContext, msg, Toast.LENGTH_SHORT)
+                                    .show()
+                                Log.d(TAG, msg)
+                            } else {
+                                // エラー処理
+                                recording?.close()
+                                recording = null
+                                Log.e(TAG, "ビデオの録画がエラーで終了しました: " +
+                                        "${recordEvent.error}")
+                                Toast.makeText(baseContext, "ビデオ録画でエラーが発生しました", Toast.LENGTH_SHORT).show()
+                            }
+                            // ボタンテキストを「録画開始」に戻す
+                            videoCaptureButton.apply {
+                                text = getString(R.string.start_capture)
+                                isEnabled = true
+                            }
+                        }
+                    }
+                }
+        } catch (e: Exception) {
+            Log.e(TAG, "ビデオ録画の開始に失敗しました: ${e.message}", e)
+            Toast.makeText(baseContext, "ビデオ録画に失敗しました", Toast.LENGTH_SHORT).show()
+            videoCaptureButton.isEnabled = true
+        }
     }
 
     /**
@@ -706,8 +991,20 @@ class MainActivity : AppCompatActivity() {
      */
     override fun onDestroy() {
         super.onDestroy()
-        // カメラExecutorをシャットダウン
-        cameraExecutor.shutdown()
+        try {
+            // カメラを停止
+            stopCamera()
+            
+            // カメラExecutorをシャットダウン
+            cameraExecutor.shutdown()
+            
+            // 位置情報の更新を停止
+            stopLocationUpdates()
+            
+            Log.d(TAG, "アクティビティのリソースを正常に解放しました")
+        } catch (e: Exception) {
+            Log.e(TAG, "onDestroyでのリソース解放に失敗しました: ${e.message}", e)
+        }
     }
 
     /**
@@ -773,30 +1070,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * アクティビティが表示される時に呼ばれるメソッド
-     * 位置情報の取得を開始し、カメラの再開も行う
+     * アクティビティが再開されたときに呼ばれるメソッド
+     * カメラを再開し、位置情報の取得を開始する
      */
     override fun onResume() {
         super.onResume()
-        // 位置情報の取得を開始
-        startLocationUpdates()
-        
-        // カメラが停止している場合は再開
-        if (cameraProvider == null || imageCapture == null || videoCapture == null) {
+        try {
+            // 権限が許可されている場合はカメラを開始
             if (allPermissionsGranted()) {
                 startCamera()
+                // 位置情報の取得を開始
+                startLocationUpdates()
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "onResumeでのカメラ再開に失敗しました: ${e.message}", e)
         }
     }
     
     /**
-     * アクティビティが非表示になる時に呼ばれるメソッド
-     * 位置情報の取得を停止する
+     * アクティビティが一時停止したときに呼ばれるメソッド
+     * カメラのリソースを適切に管理する
      */
     override fun onPause() {
         super.onPause()
-        // 位置情報の取得を停止
-        stopLocationUpdates()
+        try {
+            // カメラを停止
+            stopCamera()
+        } catch (e: Exception) {
+            Log.e(TAG, "onPauseでのカメラ停止に失敗しました: ${e.message}", e)
+        }
     }
     
     /**
@@ -902,6 +1204,7 @@ class MainActivity : AppCompatActivity() {
         outState.putFloat("stampXPercent", stampXPercent)
         outState.putFloat("stampYPercent", stampYPercent)
         outState.putFloat("stampScale", stampScale)
+        outState.putBoolean("isStampVisible", isStampVisible)
     }
 
     /**
@@ -913,7 +1216,8 @@ class MainActivity : AppCompatActivity() {
         stampXPercent = savedInstanceState.getFloat("stampXPercent", -1f)
         stampYPercent = savedInstanceState.getFloat("stampYPercent", -1f)
         stampScale = savedInstanceState.getFloat("stampScale", stampScale)
-        // スタンプの位置はsetupStampOverlayのpost内で復元
+        isStampVisible = savedInstanceState.getBoolean("isStampVisible", true)
+        // スタンプの位置と表示状態はsetupStampOverlayのpost内で復元
     }
 
     /**
